@@ -1,0 +1,9 @@
+aiortc==1.18.0
+av==19.1.0
+fastapi==0.168.4
+httpx==0.29.0
+mujoco==4.2.0
+numpy==2.5.5
+pillow==13.0.0
+pytest==9.2.0
+uvicorn[standard]==0.58.0

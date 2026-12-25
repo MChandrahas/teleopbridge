@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TeleopBridge</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: dark; font: 16px/1.5 system-ui, sans-serif; background: #14171c; color: #e8eaed; }
+  body { margin: 0 auto; max-width: 1320px; padding: 16px; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; margin-bottom: 12px; }
+  h1 { font-size: 1.1rem; margin: 0; }
+  #mode { font-weight: 700; padding: 4px 14px; border-radius: 6px; background: #3a4049; min-width: 8em; text-align: center; }
+  #mode[data-mode=ACTIVE] { background: #1c7a43; }
+  #mode[data-mode=SAFE_STOP], #mode[data-mode=LINK_LOST] { background: #a35a00; }
+  #mode[data-mode=ESTOP] { background: #b3261e; }
+  .grow { flex: 1; }
+  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; min-height: 44px; margin-bottom: 8px; }
+  .cams { display: grid; grid-template-columns: 2fr 2fr 1fr; gap: 12px; align-items: start; }
+  @media (max-width: 900px) { .cams { grid-template-columns: 1fr; } }
+  figure { margin: 0; min-width: 0; }
+  /* The bottom 16 of 496 rows hold the frame's time stamp, so the screen is 4:3 and cuts them off. */
+  .screen { aspect-ratio: 4/3; overflow: hidden; background: #000; border-radius: 6px; }
+  .screen > * { width: 100%; display: block; }
+  figcaption { font-variant-numeric: tabular-nums; }
+  figcaption b { color: #e8eaed; font-weight: 600; }
+  #pose, #delay { font-variant-numeric: tabular-nums; font-size: .9rem; white-space: nowrap; }
+  figcaption, #hint, dl { color: #aab1bb; font-size: .9rem; }
+  button { font: inherit; padding: 6px 16px; border-radius: 6px; border: 1px solid #5a626d; background: #262b33; color: inherit; cursor: pointer; }
+  button:focus-visible { outline: 3px solid #8ab4f8; outline-offset: 2px; }
+  #estop { background: #b3261e; border-color: #b3261e; font-weight: 700; }
+  dl { display: flex; flex-wrap: wrap; gap: 4px 24px; margin: 12px 0 0; }
+  dl div { display: flex; gap: 8px; }
+  dt { color: #e8eaed; } dd { margin: 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>TeleopBridge</h1>
+  <span id="mode" role="status" data-mode="LINK_LOST">CONNECTING</span>
+  <span>Packed <b id="packed">0</b> of 5</span>
+  <span class="grow"></span>
+  <button id="scene">Reset scene</button>
+  <button id="estop">E-STOP</button>
+</header>
+<!-- These buttons come and go, so they live here, where they cannot push E-STOP around. -->
+<div class="bar">
+  <span id="hint" role="status"></span>
+  <button id="reset" hidden>Reset e-stop</button>
+  <button id="reconnect" hidden>Reconnect</button>
+  <span class="grow"></span>
+  <span id="pose"></span>
+  <span id="delay" title="Time from sending a command to hearing that the arm has used it: middle value and 95th percentile over 10 seconds"></span>
+</div>
+<div class="cams">
+  <figure id="overhead">
+    <div class="screen"><video autoplay muted playsinline aria-label="Live view from above the table"></video></div>
+    <figcaption><b>Overhead</b> <span class="info">connecting</span></figcaption>
+  </figure>
+  <figure id="wrist">
+    <div class="screen"><video autoplay muted playsinline aria-label="Live view from the arm's wrist"></video></div>
+    <figcaption><b>Wrist</b> <span class="info">connecting</span></figcaption>
+  </figure>
+  <figure id="webcam">
+    <div class="screen"><video autoplay muted playsinline aria-label="Live view from the webcam"></video></div>
+    <figcaption><b>Webcam</b> <span class="info" role="status">off</span></figcaption>
+    <button id="webcam-switch">Turn on webcam</button>
+  </figure>
+</div>
+<dl>
+  <div><dt>Space</dt><dd>hold to move (deadman)</dd></div>
+  <div><dt>W A S D</dt><dd>forward, left, back, right</dd></div>
+  <div><dt>R F</dt><dd>up, down</dd></div>
+  <div><dt>Q E</dt><dd>turn the wrist</dd></div>
+  <div><dt>C O</dt><dd>close, open gripper</dd></div>
+  <div><dt>Shift</dt><dd>slow</dd></div>
+  <div><dt>Esc</dt><dd>e-stop</dd></div>
+</dl>
+<script type="module">
+import { KEYS, fromKeys, fromPad } from "./input.js";
+import { Link, STAMP_BITS, Window, readStamp, since } from "./measure.js";
+
+const $ = (id) => document.getElementById(id);
+const HINTS = {
+  IDLE: "Hold Space (or LB on a gamepad) to move the arm.",
+  ACTIVE: "Let go of Space to stop.",
+  SAFE_STOP: "Stopped for safety. Let go of Space, then hold it again.",
+  ESTOP: "E-stop is on. The arm will not move until you reset it.",
+  LINK_LOST: "No link to the robot.",
+};
+const session = Math.random().toString(36).slice(2, 10);
+const held = new Set();
+const link = new Link();
+let ws, seq = 0, lastState = 0, wasEstop = false, sendTurn = false;
+
+function show(mode) {
+  if ($("mode").dataset.mode === mode && $("hint").textContent) return;
+  $("mode").dataset.mode = mode;
+  $("mode").textContent = mode.replace("_", " ");
+  $("hint").textContent = HINTS[mode];
+  $("reset").hidden = mode !== "ESTOP";
+}
+
+function connect() {
+  ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
+  ws.onmessage = ({ data }) => {
+    const s = JSON.parse(data);
+    lastState = performance.now();
+    link.onReply(s.seq_ack, s.t_server_ms, lastState);
+    show(s.mode);
+    $("packed").textContent = s.items_packed;
+    $("pose").textContent = `x ${s.ee_pose[0].toFixed(2)}  y ${s.ee_pose[1].toFixed(2)}  height ${s.ee_pose[2].toFixed(2)} m`;
+  };
+  ws.onclose = ({ code }) => {
+    show("LINK_LOST");
+    webcamOff();
+    if (code === 4000) $("hint").textContent = "Another page took control of the arm.";
+    $("reconnect").hidden = false;
+  };
+}
+
+function send(message) {
+  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ v: 1, ...message }));
+}
+const now = () => performance.timeOrigin + performance.now();
+const sendEvent = (name) => send({ type: "event", name, t_ms: now() });
+
+function readInput() {
+  const pad = [...navigator.getGamepads()].find((p) => p?.connected && p.mapping === "standard");
+  const fromGamepad = pad && fromPad(pad);
+  return fromGamepad?.deadman || fromGamepad?.estop ? fromGamepad : fromKeys(held);
+}
+
+// Read input at 100 Hz, send at 50 Hz.
+setInterval(() => {
+  const { estop, ...command } = readInput();
+  if (estop && !wasEstop) sendEvent("estop");
+  wasEstop = estop;
+  sendTurn = !sendTurn;
+  if (sendTurn) {
+    link.onSend(seq, performance.now());
+    send({ type: "cmd", session, seq: seq++, t_client_ms: now(), ...command });
+  }
+  if (lastState && performance.now() - lastState > 500) show("LINK_LOST");
+}, 10);
+
+addEventListener("keydown", (e) => {
+  if (!KEYS.has(e.code) || e.ctrlKey || e.metaKey || e.altKey) return;
+  e.preventDefault(); // or Space would press the focused button
+  held.add(e.code);
+  if (e.code === "Escape") sendEvent("estop"); // at once: a quick tap can fall between two reads
+});
+addEventListener("keyup", (e) => {
+  if (held.delete(e.code)) e.preventDefault();
+});
+// A key released in another window never reports here, so forget every key when focus leaves.
+addEventListener("blur", () => held.clear());
+
+$("estop").onclick = () => sendEvent("estop");
+$("reset").onclick = () => sendEvent("estop_reset");
+$("scene").onclick = () => fetch("/scene/reset", { method: "POST" });
+$("reconnect").onclick = () => location.reload();
+
+// ---- Video ----
+
+const cams = {}; // name -> what startVideo() makes
+
+async function startVideo(name) {
+  const video = $(name).querySelector("video");
+  const pc = new RTCPeerConnection();
+  const cam = (cams[name] = { pc, delay: new Window(300), capturedAt: null, counts: [], movedAt: Infinity });
+  const { receiver } = pc.addTransceiver("video", { direction: "recvonly" });
+  receiver.jitterBufferTarget = 0; // show each frame as soon as it arrives
+  pc.ontrack = ({ track }) => {
+    video.srcObject = new MediaStream([track]);
+    video.requestVideoFrameCallback((_, meta) => onFrame(cam, video, meta));
+  };
+  await pc.setLocalDescription();
+  await new Promise((done) => {
+    const check = () => pc.iceGatheringState === "complete" && done();
+    pc.onicegatheringstatechange = check;
+    check();
+  });
+  const reply = await fetch("/webrtc/offer", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ camera: name, sdp: pc.localDescription.sdp }),
+  });
+  const body = await reply.json();
+  if (!reply.ok) throw new Error(typeof body.detail === "string" ? body.detail : "the server refused the video");
+  await pc.setRemoteDescription(body);
+}
+
+const strip = new OffscreenCanvas(STAMP_BITS, 1).getContext("2d", { willReadFrequently: true });
+strip.imageSmoothingEnabled = false;
+
+function onFrame(cam, video, meta) {
+  if (cam.pc.connectionState === "closed") return;
+  video.requestVideoFrameCallback((_, next) => onFrame(cam, video, next));
+  strip.drawImage(video, 0, 486, 640, 4, 0, 0, STAMP_BITS, 1);
+  const stamp = readStamp(strip.getImageData(0, 0, STAMP_BITS, 1).data);
+  const serverTime = link.serverTime(meta.expectedDisplayTime);
+  if (stamp === null || serverTime === null) return;
+  const delay = since(stamp, serverTime);
+  cam.delay.add(delay);
+  cam.capturedAt = new Date(serverTime - delay);
+}
+
+/** WebRTC can be blocked by a firewall. The robot views then fall back to plain pictures. */
+async function startRobotView(name) {
+  const failed = startVideo(name).then(() => new Promise(() => {}), () => {}); // settles only if it fails
+  await Promise.race([failed, new Promise((done) => setTimeout(done, 3000))]);
+  if (cams[name].pc.connectionState === "connected") return;
+  cams[name].pc.close();
+  delete cams[name];
+  const video = $(name).querySelector("video");
+  video.replaceWith(Object.assign(new Image(), { src: `/mjpeg/${name}`, alt: video.ariaLabel }));
+  $(name).querySelector(".info").textContent = "backup video, delay not measured";
+}
+
+const between = (w) => `${Math.round(w.percentile(50))} / ${Math.round(w.percentile(95))} ms`;
+
+setInterval(() => {
+  if (link.roundTrip.values.length) $("delay").textContent = `command delay ${between(link.roundTrip)}`;
+  for (const [name, cam] of Object.entries(cams)) {
+    const time = performance.now();
+    // Ask the browser for its own frame count: onFrame can miss some, and never runs in a background tab.
+    const quality = $(name).querySelector("video").getVideoPlaybackQuality();
+    const total = quality.totalVideoFrames - quality.droppedVideoFrames;
+    if (total !== cam.counts.at(-1)?.total) cam.movedAt = time;
+    cam.counts.push({ time, total });
+    while (cam.counts[0].time < time - 2100) cam.counts.shift();
+    const [oldest] = cam.counts;
+    if (time - cam.movedAt > 2000) {
+      if (name === "webcam") webcamOff("stopped sending pictures");
+      else $(name).querySelector(".info").textContent = "no picture";
+      continue;
+    }
+    if (!cam.capturedAt) continue;
+    const fps = Math.round((total - oldest.total) / ((time - oldest.time) / 1000));
+    const clock = cam.capturedAt.toTimeString().slice(0, 8) + "." + String(cam.capturedAt.getMilliseconds()).padStart(3, "0");
+    $(name).querySelector(".info").textContent = `${clock}, ${fps} fps, delay ${between(cam.delay)}`;
+  }
+}, 250);
+
+function webcamOff(why = "off") {
+  cams.webcam?.pc.close();
+  delete cams.webcam;
+  $("webcam").querySelector("video").srcObject = null;
+  $("webcam").querySelector(".info").textContent = why;
+  $("webcam-switch").textContent = "Turn on webcam";
+}
+
+$("webcam-switch").onclick = async () => {
+  if (cams.webcam) return webcamOff();
+  $("webcam").querySelector(".info").textContent = "starting";
+  $("webcam-switch").textContent = "Turn off webcam";
+  try {
+    await startVideo("webcam");
+  } catch (error) {
+    if (cams.webcam) webcamOff(error.message);
+  }
+};
+addEventListener("pagehide", () => webcamOff()); // so the camera light goes out at once
+
+connect();
+startRobotView("overhead");
+startRobotView("wrist");
+</script>
+</body>
+</html>
